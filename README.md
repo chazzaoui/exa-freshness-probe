@@ -65,6 +65,17 @@ Four of the ten live crawls returned zero characters. The first pass discarded t
 
 The failures cluster on bot-protected pages and they are not deterministic. CoinMarketCap failed, then succeeded three minutes later, same URL, same parameters.
 
+Two of those tags are not in the documented set. Exa's error-codes reference lists
+`CRAWL_NOT_FOUND`, `CRAWL_TIMEOUT`, `CRAWL_LIVECRAWL_TIMEOUT`, `SOURCE_NOT_AVAILABLE`,
+`UNSUPPORTED_URL` and `CRAWL_UNKNOWN_ERROR`. I saw `CRAWL_HTTP_401` with httpStatusCode
+401 and `CRAWL_EMPTY_CONTENT` with httpStatusCode 500, neither of which appears there.
+Checked against https://exa.ai/docs/reference/error-codes on 19 August 2026.
+
+The docs do not claim the list is exhaustive, and `CRAWL_UNKNOWN_ERROR` is documented as
+a 500-and-above catch-all, so this is a documentation gap rather than a contract
+violation. It still bites: a caller switching on the documented tags falls through to an
+unhandled branch on both of the ones I actually hit.
+
 The reassuring half: the cache is not poisoned by a failed live crawl, since all four URLs still served good cached copies immediately afterward, and failed crawls cost $0.00.
 
 ## The asymmetry, which is the part worth fixing
