@@ -86,13 +86,15 @@ The reassuring half: the cache is not poisoned by a failed live crawl, since all
 
 So on the endpoint that a query-level router would wrap, the caller cannot observe whether its own escalation did anything, and cannot see that the crawl silently failed on a third of bot-protected pages. On `/contents` both are visible. Surfacing `statuses` on `/search` would close that gap, and it is the one concrete change I would ask for.
 
+*(Partly addressed: an opt-in `crawlDate` field can be enabled on `/search`, which would reveal whether a crawl happened. It does not carry failure reasons. See the update at the end.)*
+
 ## Why there is no project
 
 The measurement alone meets the kill criteria: no cost delta, and one real content change in six on pages chosen to move fast.
 
-The structural argument is stronger. `maxAgeHours: N` is evaluated server-side against the actual cache timestamp. A client cannot see cache age before the call, and on `/search` cannot see it after the call either. A query-level router would therefore be guessing at exactly the quantity the server already knows, in order to trigger an escalation that is free, 8x to 21x slower, and fails roughly a third of the time without saying so.
+The second argument is that `maxAgeHours: N` is evaluated server-side against the actual cache timestamp, per URL, in one parameter and with no extra round-trip. A router would replicate that at query granularity, which is coarser, to trigger an escalation that is free, 8x to 21x slower, and fails roughly a third of the time without saying so.
 
-That is not a gap in Exa's freshness. It is the opposite. The built-in parameter is better positioned than any client-side wrapper can be, because it is the only thing standing next to the cache timestamp.
+I originally wrote something stronger here: that a client *cannot* see cache age, making the router structurally impossible. That was wrong, and [the update below](#update-2026-08-21-crawldate-exists-and-i-was-wrong-about-cache-age) explains why. The conclusion holds, but the router is unnecessary rather than impossible, which is a weaker claim and the correct one.
 
 ## Limits
 
@@ -144,3 +146,180 @@ run, and the URLs it targets are chosen to move, so a rerun will not reproduce t
 figures exactly. The structural claims do not depend on that.
 
 Total spend for everything above was $0.063.
+
+---
+
+# Part two: I measured citation survival, and that did not survive either
+
+The obvious follow-up to the router was citation freshness. `/answer` returns
+`citations[]`, so: do the pages Exa cites still say what they said tomorrow? I
+built the harness, ran it two days running, and the finding dissolved under the
+checks. The mechanism that dissolved it is more interesting than the finding
+would have been.
+
+## The harness
+
+Six news-shaped queries. Per query, `/answer` with `text:true` and `/search`,
+intersecting the citation URLs against the search result set, then every cited
+URL through `/contents` twice, at `maxAgeHours:-1` and at `0`. Everything stored
+whitespace-normalized and lowercased with a SHA-256 over the normalized text.
+
+`compare.mjs` separates four things that get conflated as "citation rot":
+
+| | measures | whose fact |
+|---|---|---|
+| A | does `/answer` cite the same URLs tomorrow | Exa |
+| B | does the text `/answer` served still match the live page | Exa |
+| C | did the page itself change, live vs live | the web |
+| D | cached vs live on the same day | Exa |
+
+Separating C from B is the whole point. Pages change overnight; that is the
+internet, not a property of a search API, and folding it into one headline number
+would have produced a scary figure that means nothing.
+
+## What came back, 24.5 hours apart
+
+Citation retention was **26/48, 54%**. Per query it ranged from 2/8 on the Fed
+and Ukraine queries to 7/8 on NVIDIA earnings. Fast topics churn hardest, which
+is what you would want.
+
+Citation staleness looked like the finding: mean Jaccard **0.8888**, with
+**7/17 (41%)** below the 0.9 threshold, up from 22% measured same-day.
+
+Then the checks.
+
+## Why staleness was not a finding
+
+**The comparable set was survivorship-selected, and that was my bug.** The first
+`capture.mjs` fetched only the URLs cited *that day*. With 54% retention, half of
+day 1's pages were never re-fetched and fell out as "not captured": 20 of the 31
+exclusions. Worse, the survivors are exactly the pages `/answer` chose to keep
+citing, so any staleness number over them is biased by an unknown amount in an
+unknown direction. Fixed now — capture unions today's citations with every URL in
+every prior snapshot — but the numbers above were taken before the fix and the
+n=17 is what it is.
+
+**Length asymmetry explains part of the rest.** Comparing `/answer`'s citation
+text against `/contents` text only means something if they are the same kind of
+object. Mostly they are: 16 of 18 within 5% on length. But
+`digital-strategy.ec.europa.eu/.../ai-act-governance` returned 11,852 chars via
+`/answer` against 3,916 via `/contents`, a 3x extraction asymmetry, and it was
+the second-worst "staleness" score in the run. That is two endpoints extracting
+differently, not a stale citation.
+
+**The clean cut leaves n=1.** Isolating the 10 pages whose live fetches were
+byte-identical across both days, so the page provably did not change, only 2
+diverged from their cited text. One is the 3x extraction case above. The other is
+an AP News page where both sides are capped at exactly 1000 characters but they
+are different 1000 characters. One genuine internal inconsistency is an
+observation, not a result.
+
+## The part that looked real for a day
+
+On day 1, 11 of 48 cited pages could not be live-crawled, and the failures
+clustered perfectly by domain: openai.com 4/4, investor.nvidia.com 4/4. Since
+crawl failures are known to be nondeterministic, day 2 was the retest.
+
+It held:
+
+| domain | re-captured | failed day 1 | failed day 2 | failed both |
+|---|---|---|---|---|
+| openai.com | 3 | 3 | 3 | **3** |
+| help.openai.com | 1 | 1 | 1 | **1** |
+| investor.nvidia.com | 3 | 3 | 3 | **3** |
+| wsgr.com | 1 | 1 | 0 | 0 |
+| nvidianews.nvidia.com | 1 | 0 | 1 | 0 |
+
+Seven URLs, three domains, both days. The two that flipped are what make it
+convincing: transient failures do flip, and these did not.
+
+The story wrote itself. Exa cites primary sources it cannot refresh, and because
+`/answer` returns no `statuses` field, the caller cannot see it. For "What did
+OpenAI ship this week?", every openai.com page the answer leaned on was served
+from cache and could not be re-crawled on either day.
+
+## Three checks killed it
+
+**Did the cached copy update anyway?** For the seven URLs failing livecrawl on
+both days, **4 of 7 cached copies changed** between day 1 and day 2.
+`openai.com/products/release-notes/` went 2,719 to 3,474 characters and gained
+the August 18 entries it had been missing. So Exa refreshes these pages through
+some path other than on-demand livecrawl, and "cites sources it cannot refresh"
+is simply false.
+
+**Is the cached content junk?** No. Sampling the cached text shows real article
+content on every one, not a bot-block interstitial.
+
+**Is this Exa's crawler or the sites?** All five URLs return **HTTP 403 to a
+normal browser user-agent via curl**, in under 150 ms. These domains block
+automated clients at the edge. Exa is not failing to crawl them; it is being
+refused, like everyone else.
+
+## What is actually true
+
+1. openai.com, help.openai.com and investor.nvidia.com 403 automated clients.
+2. Exa's on-demand `maxAgeHours: 0` therefore times out on them, reproducibly.
+3. Exa's index refreshes them anyway, with real and newer content.
+4. The caller cannot see step 2, because `/answer` and `/search` carry no
+   `statuses` field.
+
+Steps 1 to 3 are a search API handling hostile domains correctly, and it is worth
+saying plainly that the index came out of this looking good. Step 4 is the same
+observability gap documented in part one, and it is the only complaint here.
+
+It also means the harm implied in part one is smaller than it reads. Every factual
+claim there stands, but the cache sitting behind those silent failures is being
+maintained, so a silent livecrawl failure mostly costs you nothing.
+
+## Limits
+
+The usable n was 17 of 48, survivorship-selected, before the union fix. Six
+queries on one account. The curl check was run from a residential IP, so it shows
+those domains refuse ordinary automated clients; it does not establish what they
+serve to Exa's crawler specifically.
+
+Two captures, `$0.157` and `$0.155`. Everything on this page, both parts, cost
+`$0.38`.
+
+
+---
+
+# Update, 2026-08-21: `crawlDate` exists, and I was wrong about cache age
+
+Tanishq at Exa support replied to the email this repo was written to accompany,
+and corrected a claim in it. Reproducing the relevant part:
+
+> For freshness reasoning on `/search`, we can return a `crawlDate` timestamp on
+> each result that tells you when the page was last crawled. That gives you a
+> direct cache-age signal without needing to diff content. It does not include
+> crawl failure reasons the way `/contents` does.
+
+I had written that a client cannot see cache age, and built the structural half
+of the router argument on it. That is wrong. `crawlDate` is opt-in per account
+rather than on by default, which is why it never appeared: re-checking after the
+reply, `/search` results carry `id, title, url, publishedDate, author, text,
+image, favicon` and no `crawlDate`, and `/contents` results likewise. So every
+number on this page was measured correctly against the API as it behaved for this
+account. The error was in the sweeping claim, not the data.
+
+**What changes.** The router is unnecessary, not impossible. With `crawlDate` a
+client would hold the same timestamp the server uses, so "strictly less informed"
+is dead. What survives is the plainer argument: `maxAgeHours: N` already does
+per-URL freshness server-side, in one parameter, for free, and a query-level
+router would reimplement it at coarser granularity with an extra round-trip. That
+was always the stronger objection. I led with the more dramatic one, and the more
+dramatic one was the one that broke.
+
+**What does not change.** Cost is flat across `maxAgeHours` arms. Escalation
+returned byte-identical content on every URL appearing in more than one arm. Live
+crawls fail silently and nondeterministically on bot-protected domains.
+`crawlDate` carries no failure reasons, so the request to surface `statuses` on
+`/search` stands, and Exa has logged it.
+
+**What it opens.** The premise underneath this whole project -- that cache age
+predicts content divergence -- was untestable from the client and I treated it as
+unknowable. With `crawlDate` it is directly testable. I have not run it.
+
+Exa also confirmed the main result in their own words: "escalation is free, cost
+is flat, and the server already makes the freshest available choice per result. A
+client-side freshness router would indeed be less informed."
