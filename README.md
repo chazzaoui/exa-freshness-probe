@@ -241,11 +241,25 @@ from cache and could not be re-crawled on either day.
 ## Three checks killed it
 
 **Did the cached copy update anyway?** For the seven URLs failing livecrawl on
-both days, **4 of 7 cached copies changed** between day 1 and day 2.
-`openai.com/products/release-notes/` went 2,719 to 3,474 characters and gained
-the August 18 entries it had been missing. So Exa refreshes these pages through
-some path other than on-demand livecrawl, and "cites sources it cannot refresh"
-is simply false.
+both days, **4 of 7 cached copies changed** between day 1 and day 2. But
+"changed" is doing less work than it looks:
+
+| delta | reading |
+|---|---|
+| +755 chars | `openai.com/products/release-notes/`, 2,719 to 3,474, gained an August 18 entry it had been missing. A genuine refresh. |
+| +55 chars | `help.openai.com`, 0.03% of 182k. Noise. |
+| -3 chars | `openai.com/index/improving-gpt-5-6...`. Noise. |
+| -558 chars | `investor.nvidia.com/financial-info/quarterly-results/`, 725 down to 167. The cached copy got **worse**, losing its year list and press-release links. |
+
+So exactly **one** of seven is unambiguously newer content. Two are below the
+noise floor this repo established in part one, and one went backwards. That is
+still enough to falsify "cites sources it cannot refresh" -- a page that gains an
+August 18 entry while its on-demand crawl is failing is being refreshed by some
+other path -- but it does not support the stronger claim that the index is
+keeping up across the board. On this sample it demonstrably is not, in one case.
+
+The single degradation is n=1 on a navigation-heavy page and may be extraction
+variance rather than a real cache regression. I have not chased it.
 
 **Is the cached content junk?** No. Sampling the cached text shows real article
 content on every one, not a bot-block interstitial.
@@ -259,17 +273,23 @@ refused, like everyone else.
 
 1. openai.com, help.openai.com and investor.nvidia.com 403 automated clients.
 2. Exa's on-demand `maxAgeHours: 0` therefore times out on them, reproducibly.
-3. Exa's index refreshes them anyway, with real and newer content.
+3. Exa's index refreshes at least some of them anyway through another path: one
+   of the seven gained genuinely newer content while its on-demand crawl failed.
+   Two others moved by less than the noise floor, and one lost 77% of its cached
+   text.
 4. The caller cannot see step 2, because `/answer` and `/search` carry no
    `statuses` field.
 
-Steps 1 to 3 are a search API handling hostile domains correctly, and it is worth
-saying plainly that the index came out of this looking good. Step 4 is the same
-observability gap documented in part one, and it is the only complaint here.
+Steps 1 to 3 are a search API dealing with hostile domains, and mostly dealing
+with them. The honest summary is narrower than "the index came out of this
+looking good": it kept at least one blocked page current, held three steady, and
+degraded one. Step 4 is the same observability gap documented in part one, and it
+is the only complaint here.
 
 It also means the harm implied in part one is smaller than it reads. Every factual
-claim there stands, but the cache sitting behind those silent failures is being
-maintained, so a silent livecrawl failure mostly costs you nothing.
+claim there stands, but a silent livecrawl failure does not automatically leave
+you on stale content, because at least some of those pages are refreshed by
+another path.
 
 ## Limits
 
@@ -277,6 +297,15 @@ The usable n was 17 of 48, survivorship-selected, before the union fix. Six
 queries on one account. The curl check was run from a residential IP, so it shows
 those domains refuse ordinary automated clients; it does not establish what they
 serve to Exa's crawler specifically.
+
+The seven both-day failures were six `CRAWL_LIVECRAWL_TIMEOUT` plus one URL that
+timed out on day 1 and returned `CRAWL_UNKNOWN_ERROR` on day 2, so "timed out on
+both days" would be wrong; they failed to live-crawl on both days.
+
+This repo keeps the probe scripts and the raw captures for probe 2 and for both
+citation-survival days. Probes 1, 3 and 4 print to stdout and their raw output was
+not retained, so those figures are reproducible by re-running rather than
+checkable against a stored artifact.
 
 Two captures, `$0.157` and `$0.155`. Everything on this page, both parts, cost
 `$0.38`.
